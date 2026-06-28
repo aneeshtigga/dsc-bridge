@@ -1,5 +1,7 @@
 # DSC Bridge
 
+[![Download](https://img.shields.io/badge/Download-v1.0.0-blue?style=for-the-badge&logo=github)](https://github.com/aneeshtigga/dsc-bridge/releases/latest/download/dsc-bridge.zip)
+
 A free, open-source localhost proxy that lets you use your USB Digital Signature Certificate (DSC) on Indian government e-filing portals — without paying for proprietary signing software.
 
 ## The problem
