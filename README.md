@@ -43,13 +43,14 @@ You only need to do this once per token.
 3. A PowerShell window opens showing `DSC Bridge | http://127.0.0.1:1620/ | Ctrl+C to stop`.
 4. Go to the government portal and click **"Add Digital Signature"** (or equivalent).
 5. The bridge reads your certificate and the form fields (Serial No., Holder Name, Expiry Date) are populated automatically.
-6. Fill in the rest of the form and submit. Close the PowerShell window when done.
+6. To **sign a document** (e.g. "DSC Sign" on a form-submission page), click the sign button. The bridge embeds a digital signature into the PDF and your token prompts for its PIN. The first time you sign, the bridge downloads its PDF-signing libraries (~6 MB, one time) — this needs an internet connection.
+7. Fill in the rest of the form and submit. Close the PowerShell window when done.
 
 ## Supported portals
 
 Any portal that uses the nSign XML protocol on port 1620. Confirmed working:
 
-- IP India Trademark e-Filing (`ipindiaonline.gov.in`)
+- IP India Trademark e-Filing (`ipindiaonline.gov.in`) — both new-user registration (reading the certificate) and document signing (DSC Sign)
 
 Likely compatible (same protocol, untested):
 
@@ -73,10 +74,10 @@ The following mitigations are in place:
 The nSign XML protocol works like this:
 
 1. The portal JavaScript POSTs an XML request to `http://127.0.0.1:1620`.
-2. For `pkiNetworkCertExt`: the bridge reads matching certificates from the Windows Certificate Store, builds an inner XML with the holder's CN, serial number, expiry date, CA name, and DER certificate, base64-encodes it, and returns it in a `<data>` element.
-3. For `pkiNetworkSign` / `pkiNetworkCMS`: the bridge locates the matching certificate by thumbprint or serial number, performs a PKCS#7 / CMS detached or attached signature using SHA-256 and the token's private key, and returns the base64-encoded signature.
+2. For `pkiNetworkCertExt` (reading the certificate): the bridge reads matching certificates from the Windows Certificate Store, builds an inner XML with the holder's CN, serial number, expiry date, CA name, and DER certificate, base64-encodes it, and returns it in a `<data>` element.
+3. For `pkiNetworkSign` (signing a document): the request carries a base64 PDF and a `<pdf>` block describing where to place the visible signature (page, coordinates, reason, location). The bridge locates the signing certificate by serial number, embeds a detached PKCS#7 / CMS signature (SHA-256) into the PDF — computing the signature with the token's private key, which never leaves the token — and returns the complete signed PDF, base64-encoded, in a `<data>` element.
 
-The signing request may prompt your token for a PIN depending on the token's policy.
+The signing request prompts your token for its PIN. PDF signing is performed with [iTextSharp](https://github.com/itext/itextsharp) + [BouncyCastle](https://www.bouncycastle.org/), downloaded from NuGet to a local `lib\` folder the first time you sign.
 
 ## Files
 

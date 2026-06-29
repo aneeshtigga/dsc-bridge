@@ -1,0 +1,6 @@
+# PDF-signing libraries downloaded at runtime (AGPL — fetched from NuGet, not redistributed here)
+lib/
+*.nupkg
+
+# Build/zip artifacts
+dsc-bridge.zip

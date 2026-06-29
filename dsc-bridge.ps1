@@ -13,6 +13,72 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Security
 
+# ── PDF signing engine (iTextSharp 5 + BouncyCastle) ──────────────────────────
+# Downloaded once at first sign and cached in .\lib next to this script.
+# AGPL components are fetched at runtime, not redistributed with this script.
+$script:SignReady = $false
+$script:LibDir    = Join-Path $PSScriptRoot "lib"
+
+function Initialize-Signing {
+    if ($script:SignReady) { return }
+    try {
+        $itext = Join-Path $script:LibDir "itextsharp.dll"
+        $bc    = Join-Path $script:LibDir "BouncyCastle.Crypto.dll"
+
+        if (-not (Test-Path $itext) -or -not (Test-Path $bc)) {
+            Write-Host "[sign] Downloading PDF signing libraries (first run only, ~6 MB)..." -ForegroundColor DarkGray
+            New-Item -ItemType Directory -Force -Path $script:LibDir | Out-Null
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            $tmp = Join-Path $env:TEMP ("dscbridge_" + [Guid]::NewGuid().ToString("N"))
+            New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+            try {
+                # iTextSharp 5.5.13.3 (single DLL)
+                $z1 = Join-Path $tmp "it.zip"
+                Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/itextsharp/5.5.13.3/itextsharp.5.5.13.3.nupkg" -OutFile $z1 -UseBasicParsing
+                Expand-Archive $z1 (Join-Path $tmp "it") -Force
+                Copy-Item (Join-Path $tmp "it\lib\itextsharp.dll") $itext -Force
+                # Portable.BouncyCastle 1.8.9 — must match iTextSharp's strong-name reference (1.8.9.0)
+                $z2 = Join-Path $tmp "bc.zip"
+                Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/portable.bouncycastle/1.8.9/portable.bouncycastle.1.8.9.nupkg" -OutFile $z2 -UseBasicParsing
+                Expand-Archive $z2 (Join-Path $tmp "bc") -Force
+                Copy-Item (Join-Path $tmp "bc\lib\net40\BouncyCastle.Crypto.dll") $bc -Force
+            } finally {
+                Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        [Reflection.Assembly]::LoadFrom($bc)    | Out-Null
+        [Reflection.Assembly]::LoadFrom($itext) | Out-Null
+
+        if (-not ("WinCertSignature" -as [type])) {
+            $csharp = @'
+using System;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using iTextSharp.text.pdf.security;
+public class WinCertSignature : IExternalSignature {
+    private readonly X509Certificate2 _cert;
+    public WinCertSignature(X509Certificate2 cert){ _cert = cert; }
+    public string GetHashAlgorithm(){ return "SHA256"; }
+    public string GetEncryptionAlgorithm(){ return "RSA"; }
+    public byte[] Sign(byte[] message){
+        using (RSA rsa = _cert.GetRSAPrivateKey()){
+            return rsa.SignData(message, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        }
+    }
+}
+'@
+            Add-Type -TypeDefinition $csharp -ReferencedAssemblies @($itext,$bc,"System.Security","System.Core")
+        }
+
+        $script:SignReady = $true
+        Write-Host "[sign] PDF signing engine ready." -ForegroundColor DarkGreen
+    } catch {
+        Write-Host "[sign] WARNING: signing engine unavailable: $($_.Exception.Message)" -ForegroundColor Yellow
+        $script:SignReady = $false
+    }
+}
+
 # ── URL ACL ─────────────────────────────────────────────────────────────────
 $urlPrefix = "http://127.0.0.1:$Port/"
 $aclCheck  = (netsh http show urlacl url=$urlPrefix 2>&1) -join " "
@@ -148,48 +214,79 @@ function Invoke-CertExt([string]$body, [string]$txn, [string]$mac) {
     return "<response>`r`n<command>pkiNetworkCertExt</command>`r`n<ts>$ts</ts>`r`n<mac>$mac</mac>`r`n<txn>$txn</txn>`r`n<status>ok</status>`r`n<data>$innerB64</data>`r`n</response>`r`n"
 }
 
-# ── Command: pkiNetworkSign (and variants) ───────────────────────────────────
+# ── Command: pkiNetworkSign — embeds a real PDF signature ─────────────────────
 function Invoke-Sign([string]$body, [string]$txn, [string]$mac, [string]$cmd) {
-    # Parse cert and data from request
-    $certB64 = if ($body -match '<certdata>\s*([A-Za-z0-9+/\s]+=*)\s*</certdata>') { $matches[1] -replace '\s','' } else { "" }
-    $dataB64 = if ($body -match '<data>\s*([A-Za-z0-9+/\s]+=*)\s*</data>')         { $matches[1] -replace '\s','' } else { "" }
+    Initialize-Signing
+    if (-not $script:SignReady) {
+        return New-ErrXml $cmd $txn $mac "ER-20" `
+            "PDF signing engine unavailable. First run needs internet to fetch iTextSharp; check your connection and retry."
+    }
 
-    if (-not $certB64) { return New-ErrXml $cmd $txn $mac "ER-02" "No certdata in request" }
+    # Signer is identified by serial number (SN attribute), not by an embedded cert.
+    $snFilter = if ($body -match "name=[`"']SN[`"']>([^<]*)<") { $matches[1].Trim() } else { "" }
+
+    # Visible-signature placement from the <pdf> block.
+    $page = if ($body -match '<page>\s*([0-9]+)\s*</page>') { [int]$matches[1] } else { 1 }
+    $cx = 10.0; $cy = 10.0; $cw = 200.0; $ch = 100.0
+    if ($body -match '<cood>\s*([0-9]+)\s*,\s*([0-9]+)\s*</cood>') { $cx = [double]$matches[1]; $cy = [double]$matches[2] }
+    if ($body -match '<size>\s*([0-9]+)\s*,\s*([0-9]+)\s*</size>') { $cw = [double]$matches[1]; $ch = [double]$matches[2] }
+    $reason   = if ($body -match '<reason>([^<]*)</reason>')     { $matches[1].Trim() } else { "" }
+    $location = if ($body -match '<location>([^<]*)</location>') { $matches[1].Trim() } else { "" }
+
+    $dataB64 = if ($body -match '<data>\s*([A-Za-z0-9+/\s]+=*)\s*</data>') { $matches[1] -replace '\s','' } else { "" }
+    if (-not $dataB64) { return New-ErrXml $cmd $txn $mac "ER-02" "No data (PDF) in request" }
+
+    # Find the signing certificate by serial number; fall back to any valid DSC.
+    [array]$certs = @(Get-SigningCerts "" $snFilter)
+    if ($certs.Count -eq 0) { [array]$certs = @(Get-SigningCerts "" "") }
+    if ($certs.Count -eq 0) {
+        return New-ErrXml $cmd $txn $mac "ER-03" "Signing certificate (SN=$snFilter) not found. Is the USB token inserted?"
+    }
+    $signingCert = $certs[0]
 
     try {
-        $certBytes = [Convert]::FromBase64String($certB64)
-        $reqCert   = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($certBytes)
+        $pdfBytes = [Convert]::FromBase64String($dataB64)
 
-        # Locate the matching cert with private key in Windows store
-        $signingCert = $null
-        foreach ($scope in @("CurrentUser","LocalMachine")) {
-            $store = New-Object System.Security.Cryptography.X509Certificates.X509Store(
-                "MY", [System.Security.Cryptography.X509Certificates.StoreLocation]$scope)
-            $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly)
-            $match = $store.Certificates |
-                Where-Object { $_.HasPrivateKey -and ($_.Thumbprint -eq $reqCert.Thumbprint -or $_.SerialNumber -eq $reqCert.SerialNumber) } |
-                Select-Object -First 1
-            $store.Close()
-            if ($match) { $signingCert = $match; break }
+        $reader  = New-Object iTextSharp.text.pdf.PdfReader(, $pdfBytes)
+        $baos    = New-Object System.IO.MemoryStream
+        $stamper = [iTextSharp.text.pdf.PdfStamper]::CreateSignature($reader, $baos, [char]0)
+
+        $ap = $stamper.SignatureAppearance
+        if ($reason)   { $ap.Reason   = $reason }
+        if ($location) { $ap.Location = $location }
+        $np = $reader.NumberOfPages
+        if ($page -lt 1)   { $page = 1 }
+        if ($page -gt $np) { $page = $np }
+        $rect = New-Object iTextSharp.text.Rectangle([float]$cx, [float]$cy, [float]($cx + $cw), [float]($cy + $ch))
+        $ap.SetVisibleSignature($rect, $page, "sig1")
+
+        $signer = New-Object WinCertSignature($signingCert)
+
+        # Build the full cert chain (leaf + intermediates + root) for the signature.
+        $parser   = New-Object Org.BouncyCastle.X509.X509CertificateParser
+        $chainObj = New-Object System.Security.Cryptography.X509Certificates.X509Chain
+        $chainObj.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+        $null = $chainObj.Build($signingCert)
+        $bcList = New-Object System.Collections.Generic.List[Org.BouncyCastle.X509.X509Certificate]
+        if ($chainObj.ChainElements.Count -gt 0) {
+            foreach ($el in $chainObj.ChainElements) { $bcList.Add($parser.ReadCertificate($el.Certificate.RawData)) }
+        } else {
+            $bcList.Add($parser.ReadCertificate($signingCert.RawData))
         }
+        $chain = [Org.BouncyCastle.X509.X509Certificate[]]$bcList.ToArray()
 
-        if (-not $signingCert) {
-            return New-ErrXml $cmd $txn $mac "ER-03" "Certificate not found in Windows store or has no private key"
-        }
+        # Detached PKCS#7 signature, SHA-256. Triggers the token PIN prompt.
+        [iTextSharp.text.pdf.security.MakeSignature]::SignDetached(
+            $ap, $signer, $chain, $null, $null, $null, 0,
+            [iTextSharp.text.pdf.security.CryptoStandard]::CMS)
 
-        $dataBytes = if ($dataB64) { [Convert]::FromBase64String($dataB64) } else { [byte[]]@() }
+        $signed = $baos.ToArray()
+        $stamper.Close(); $reader.Close()
 
-        # PKCS#7 / CMS attached signature with SHA-256
-        $content = New-Object System.Security.Cryptography.Pkcs.ContentInfo([byte[]]$dataBytes)
-        $cms     = New-Object System.Security.Cryptography.Pkcs.SignedCms($content, $false)
-        $signer  = New-Object System.Security.Cryptography.Pkcs.CmsSigner($signingCert)
-        $signer.DigestAlgorithm  = New-Object System.Security.Cryptography.Oid("2.16.840.1.101.3.4.2.1")  # SHA-256
-        $signer.IncludeOption    = [System.Security.Cryptography.X509Certificates.X509IncludeOption]::EndCertOnly
-        $cms.ComputeSignature($signer, $false)   # $false = silent PIN prompt if token needs it
-
-        $signedB64 = [Convert]::ToBase64String($cms.Encode())
+        Write-Host "  signed PDF: $($pdfBytes.Length) -> $($signed.Length) bytes  (SN=$($signingCert.SerialNumber), page $page)" -ForegroundColor Gray
+        $signedB64 = [Convert]::ToBase64String($signed)
         $ts = (Get-Date).ToString("yyyy-MM-ddTHH:mm:ss.fffffffzzz")
-        return "<response>`r`n<command>$cmd</command>`r`n<ts>$ts</ts>`r`n<mac>$mac</mac>`r`n<txn>$txn</txn>`r`n<status>ok</status>`r`n<signdata>$signedB64</signdata>`r`n</response>`r`n"
+        return "<response>`r`n<command>$cmd</command>`r`n<ts>$ts</ts>`r`n<mac>$mac</mac>`r`n<txn>$txn</txn>`r`n<status>ok</status>`r`n<data>$signedB64</data>`r`n</response>`r`n"
 
     } catch {
         $msg = $_.Exception.Message
